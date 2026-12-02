@@ -3,11 +3,10 @@ permissions: read-all
 
 on:
   workflow_dispatch:
-    branches:
-      - main
 
 jobs:
   validations:
+    if: github.ref == 'refs/heads/main'
     name: Run tests
     uses: ./.github/workflows/pr.yaml
 

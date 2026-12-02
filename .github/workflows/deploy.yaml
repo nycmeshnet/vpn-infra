@@ -7,15 +7,15 @@ on:
       - main
       - james/sn11
   workflow_dispatch:
-    branches:
-      - main
 
 jobs:
   validations:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     name: Run tests
     uses: ./.github/workflows/pr.yaml
 
   generate_configs:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     name: Generate configs
     uses: ./.github/workflows/generate_configs.yaml
 

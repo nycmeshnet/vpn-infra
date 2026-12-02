@@ -29,6 +29,9 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    concurrency:
+      group: vpn-${{ inputs.environment }}
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # @v4
@@ -90,8 +93,10 @@ jobs:
           sudo ip link set up dev wg0
 
       - name: Run playbook
+        env:
+          VPN_VARFILE: ${{ inputs.varfile }}
         run: |
-          mv "${{ inputs.varfile }}" wireguard.yaml
+          mv "$VPN_VARFILE" wireguard.yaml
           export PATH="$HOME/.local/bin:$PATH"
           ansible-playbook -i inventory.yaml bounce_interfaces.yaml
         working-directory: ./ansible/
