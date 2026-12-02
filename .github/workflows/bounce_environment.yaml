@@ -71,6 +71,12 @@ jobs:
           terraform validate
         working-directory: ./terraform/
 
+      - name: Validate deployment inventory
+        env:
+          VPN_ENVIRONMENT: ${{ inputs.environment }}
+          VPN_VARFILE: ${{ inputs.varfile }}
+        run: python3 scripts/validate_inventory.py --environment "$VPN_ENVIRONMENT" --file "ansible/$VPN_VARFILE"
+
       - name: Setup WireGuard
         run: |
           sudo apt-get update && sudo apt-get install -y wireguard

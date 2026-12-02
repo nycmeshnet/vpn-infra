@@ -37,8 +37,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Setup ansible
-        run: pip install --require-hashes -r requirements.txt && export PATH="$HOME/.local/bin:$PATH" && ansible-galaxy collection install -r ansible/roles/requirements.yml
+      - name: Python dependencies
+        run: pip install --require-hashes -r requirements.txt
+
+      - name: Validate deployment inventory
+        env:
+          VPN_ENVIRONMENT: ${{ inputs.environment }}
+          VPN_VARFILE: ${{ inputs.varfile }}
+        run: python3 scripts/validate_inventory.py --environment "$VPN_ENVIRONMENT" --file "ansible/$VPN_VARFILE"
+
+      - name: Setup Ansible collections
+        run: ansible-galaxy collection install -r ansible/roles/requirements.yml
 
       - name: Setup Terraform with specified version on the runner
         uses: hashicorp/setup-terraform@5e8dbf3c6d9deaf4193ca7a8fb23f2ac83bb6c85 # @v4.0.0

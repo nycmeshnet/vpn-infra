@@ -16,6 +16,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # @v4
 
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # @v5
+        with:
+          python-version: '3.11'
+
+      - name: Python dependencies
+        run: pip install --require-hashes -r requirements.txt
+
+      - name: Validate inventories and run tests
+        run: ./test.sh
+
       - name: Setup Terraform with specified version on the runner
         uses: hashicorp/setup-terraform@5e8dbf3c6d9deaf4193ca7a8fb23f2ac83bb6c85 # @v4.0.0
         with:
@@ -50,22 +60,3 @@ jobs:
           setup_python: "true"
           working_directory: "./ansible/"
           requirements_file: ""
-
-      - name: Python dependencies
-        run: pip install --require-hashes -r requirements.txt
-
-      - name: Run tests dev3
-        run: ansible-playbook tests.yaml --extra-vars 'env_file=dev.yaml expected_range=10.70.248.0/24 expected_default=10.70.248.1'
-        working-directory: ./ansible/
-
-      - name: Run tests prod2
-        run: ansible-playbook tests.yaml --extra-vars 'env_file=wireguard_sn10.yaml expected_range=10.70.183.0/24,10.70.247.0/24 expected_default=10.70.247.1'
-        working-directory: ./ansible/
-
-      - name: Run tests prod1
-        run: ansible-playbook tests.yaml --extra-vars 'env_file=wireguard_sn3.yaml expected_range=10.70.183.0/24,10.70.249.0/24,10.70.250.0/24 expected_default=10.70.250.1'
-        working-directory: ./ansible/
-
-      - name: Run tests prod11
-        run: ansible-playbook tests.yaml --extra-vars "env_file=wireguard_sn11.yaml expected_range=10.70.183.0/24,10.70.246.0/24 expected_default=10.70.246.1"
-        working-directory: ./ansible/

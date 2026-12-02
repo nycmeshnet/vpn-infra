@@ -49,8 +49,8 @@ IMPORTANT COSTING NOTES:
 | `PEER_PUBLIC_KEY` | Your public key | Should be a wireguard **public** key  |
 | `INTERFACE_ADDRESS` | Address for the wireguard interface | Should be a unique `/30` in the assigned range (`10.70.250.0/24`). |
 | `NEIGHBORS` | Neighbor IP address  | An IP address |
-| `TX_LENGTH` | MTU. The default is `1420`.  | Should be a unique number |
-| `COST` | The OSPF cost of the link from the VPN server to your remote hub. The default is `100`.  | Should be a unique number |
+| `TX_LENGTH` | MTU. The default is `1420`. | Integer `100–1500` |
+| `COST` | The OSPF cost of the link from the VPN server to your remote hub. The default is `100`. | Integer `1–65534` |
 | `PEER_ALLOWED_IPS` | IPs allowed to connect. Default `0.0.0.0/0`. | IP range |
 | `PEER_PERSISTENT_KEEPALIVE` | Persistent keepalive. Default `25`. | Integer |
 | `PEER_ENDPOINT` | Optional - adds Endpoint for use as a client. | String (e.g. `199.170.132.43:51820`) |
@@ -63,3 +63,11 @@ IMPORTANT COSTING NOTES:
 4. After your pull request is created, a build will automatically run. If it fails, correct the configuration issue.
 
 5. A volunteer will merge your pull request, you can then [set up your device](https://wiki.nycmesh.net/books/5-networking/page/wireguard-vpn-setup-guide) and start using it.
+
+## Validate peer inventories
+
+Run `uv run --locked ./test.sh` from the repository root to validate all four inventories and run the regression tests. Run `uv run --locked python scripts/validate_inventory.py --environment prod1` to validate SN3 only.
+
+`NAME` is the case-sensitive 2–13 ASCII letter or digit suffix after `wg`. Listening ports must be integers from 1025 to 65535. Interface subnets must fit within the server’s allocation. `PEER_ALLOWED_IPS` accepts comma-separated IPv4 CIDRs, including ranges shared with other interfaces.
+
+`INTERFACE_ADDRESS` needs an IPv4 address and explicit prefix. `NEIGHBORS` must be a different IPv4 host in that subnet. Endpoints use `hostname:port` or `IPv4:port`. Keepalive accepts `0–65535` (`0` disables it). BFD accepts a positive interval in `us`, `ms`, or `s` that fits in 32-bit microseconds, and a multiplier of `1–255`. Omit optional fields to use their defaults.

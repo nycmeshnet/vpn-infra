@@ -22,6 +22,9 @@ jobs:
       - name: Setup ansible
         run: pip install --require-hashes -r requirements.txt && export PATH="$HOME/.local/bin:$PATH" && ansible-galaxy collection install -r ansible/roles/requirements.yml
 
+      - name: Validate all WireGuard inventories
+        run: python3 scripts/validate_inventory.py
+
       - name: Run playbook
         run: |
           export PATH="$HOME/.local/bin:$PATH"
