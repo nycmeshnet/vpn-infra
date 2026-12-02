@@ -1,0 +1,5 @@
+---
+vpn_mgt_inventory_file: wireguard.yaml
+vpn_mgt_cleanup: report
+vpn_mgt_report_only: false
+vpn_mgt_cleanup_approved: []

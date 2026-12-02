@@ -29,7 +29,7 @@
 # VPNs are supposed to be for external connections and this prevents the ouroboros condition
 -A INPUT -s 10.0.0.0/8 -p udp -m udp --dport 51820:53000 -j REJECT --reject-with icmp-port-unreachable
 
-{% for wg_config in wireguard_configs %}
+{% for wg_config in vpn_mgt_inventory.wireguard_configs %}
 -A INPUT -p udp -m state --state NEW --dport {{ wg_config.PORT }} -j ACCEPT
 {% endfor %}
 

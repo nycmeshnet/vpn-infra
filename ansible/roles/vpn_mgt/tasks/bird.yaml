@@ -1,12 +1,15 @@
-- name: Copy bird.conf
+---
+- name: Copy and validate BIRD configuration
   ansible.builtin.template:
-    src: ./templates/bird.conf.j2
-    dest: "/etc/bird/bird.conf"
+    src: bird.conf.j2
+    dest: /etc/bird/bird.conf
     owner: root
     group: root
     mode: "0644"
+    validate: /usr/sbin/bird -p -c %s
+  register: vpn_mgt_bird_template
 
-- name: IP forward via net.ipv4.ip_forward
+- name: Enable IPv4 forwarding
   ansible.posix.sysctl:
     name: net.ipv4.ip_forward
     value: '1'
@@ -14,15 +17,35 @@
     state: present
     reload: true
 
-- name: Always restart bird
-  ansible.builtin.lineinfile:
-    path: /lib/systemd/system/bird.service
-    search_string: Restart=
-    line: "Restart=always"
+- name: Ensure the BIRD service override directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/bird.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
 
-- name: Restart and enable bird service
+- name: Configure the BIRD restart policy
+  ansible.builtin.copy:
+    content: |
+      [Service]
+      Restart=always
+    dest: /etc/systemd/system/bird.service.d/vpn-mgt.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: vpn_mgt_bird_restart
+
+- name: Start and enable BIRD
   ansible.builtin.systemd_service:
     name: bird
-    state: reloaded
+    state: started
     enabled: true
-    daemon_reload: true
+    daemon_reload: "{{ vpn_mgt_bird_restart.changed }}"
+
+- name: Converge the active BIRD configuration
+  ansible.builtin.include_tasks: reload_shared.yaml
+  vars:
+    vpn_mgt_shared_service: bird
+    vpn_mgt_shared_checksum: "{{ vpn_mgt_bird_template.checksum }}"
+    vpn_mgt_shared_reload: [systemctl, reload, bird]

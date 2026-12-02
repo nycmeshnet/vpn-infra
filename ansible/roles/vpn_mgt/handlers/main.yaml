@@ -1,0 +1,5 @@
+---
+- name: Reload VPN SSH
+  ansible.builtin.service:
+    name: sshd
+    state: reloaded

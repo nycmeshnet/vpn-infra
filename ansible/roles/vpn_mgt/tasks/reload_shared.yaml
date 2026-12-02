@@ -1,0 +1,28 @@
+---
+- name: Check for a successful load of {{ vpn_mgt_shared_service }}
+  ansible.builtin.stat:
+    path: "/run/vpn-mgt/{{ vpn_mgt_shared_service }}"
+    get_checksum: false
+  register: vpn_mgt_shared_stamp
+
+- name: Read the last loaded configuration checksum
+  ansible.builtin.slurp:
+    src: "/run/vpn-mgt/{{ vpn_mgt_shared_service }}"
+  when: vpn_mgt_shared_stamp.stat.isreg | default(false)
+  register: vpn_mgt_shared_last_loaded
+
+- name: Load and record the new configuration for {{ vpn_mgt_shared_service }}
+  when: (vpn_mgt_shared_last_loaded.content | default('') | b64decode | trim) != vpn_mgt_shared_checksum
+  block:
+    - name: Load the validated configuration
+      ansible.builtin.command:
+        argv: "{{ vpn_mgt_shared_reload }}"
+      changed_when: true
+
+    - name: Record the successful load
+      ansible.builtin.copy:
+        content: "{{ vpn_mgt_shared_checksum }}\n"
+        dest: "/run/vpn-mgt/{{ vpn_mgt_shared_service }}"
+        owner: root
+        group: root
+        mode: "0600"

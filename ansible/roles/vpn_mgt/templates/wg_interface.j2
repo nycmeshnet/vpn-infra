@@ -1,4 +1,4 @@
-# Managed by ansible
+# Managed by NYC Mesh vpn-infra (vpn_mgt)
 auto wg{{ item.NAME }}
 iface wg{{ item.NAME }} inet static
         address {{ item.INTERFACE_ADDRESS }}

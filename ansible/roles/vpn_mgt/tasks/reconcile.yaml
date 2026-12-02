@@ -1,0 +1,45 @@
+---
+- name: Validate the selected WireGuard inventory on the controller
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/../scripts/validate_inventory.py"
+      - --file
+      - "{{ vpn_mgt_inventory_file }}"
+      - --range
+      - "{{ WG_PRIVATE_RANGE }}"
+      - --emit-json
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  changed_when: false
+  register: vpn_mgt_validated
+
+- name: Load validated inventory for this host
+  ansible.builtin.set_fact:
+    vpn_mgt_inventory: "{{ vpn_mgt_validated.stdout | from_json }}"
+
+- name: Validate reconciliation settings
+  ansible.builtin.assert:
+    that:
+      - vpn_mgt_cleanup in ['off', 'report', 'apply']
+      - vpn_mgt_cleanup_approved | type_debug == 'list'
+    quiet: true
+
+- name: Initialize rendered WireGuard configurations
+  ansible.builtin.set_fact:
+    vpn_mgt_rendered_peers: []
+
+- name: Render managed configuration for each peer
+  ansible.builtin.set_fact:
+    vpn_mgt_rendered_peers: "{{ vpn_mgt_rendered_peers + [vpn_mgt_rendered_peer] }}"
+  vars:
+    vpn_mgt_rendered_peer:
+      name: "wg{{ item.NAME }}"
+      address: "{{ item.INTERFACE_ADDRESS }}"
+      mtu: "{{ item.TX_LENGTH | default(1420) }}"
+      config: "{{ lookup('ansible.builtin.template', 'wg.conf.j2') }}"
+      definition: "{{ lookup('ansible.builtin.template', 'wg_interface.j2') }}"
+  loop: "{{ vpn_mgt_inventory.wireguard_configs }}"
+  no_log: true

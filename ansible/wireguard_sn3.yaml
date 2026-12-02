@@ -1,3 +1,8 @@
+# These live site-to-site tunnels need operator review before retirement.
+wireguard_protected_interfaces:
+  - wgsn10
+  - wgsn11
+
 wireguard_configs:
   ### Remote Hubs
 

@@ -1,11 +1,17 @@
-- name: Copy firewall config
+---
+- name: Copy and validate firewall configuration
   ansible.builtin.template:
-    src: ./templates/netfilter.j2
+    src: netfilter.j2
     dest: /etc/iptables/rules.v4
     owner: root
     group: root
     mode: "0600"
+    validate: /sbin/iptables-restore --test %s
+  register: vpn_mgt_firewall_template
 
-- name: Restore firewall rules
-  ansible.builtin.command:
-    cmd: "bash -c '/sbin/iptables-restore < /etc/iptables/rules.v4'"
+- name: Converge the active netfilter configuration
+  ansible.builtin.include_tasks: reload_shared.yaml
+  vars:
+    vpn_mgt_shared_service: netfilter
+    vpn_mgt_shared_checksum: "{{ vpn_mgt_firewall_template.checksum }}"
+    vpn_mgt_shared_reload: [/sbin/iptables-restore, /etc/iptables/rules.v4]

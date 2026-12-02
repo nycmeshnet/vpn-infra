@@ -1,0 +1,464 @@
+"""Discovery, planning and application for the vpn_mgt ifupdown/WireGuard role."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from contextlib import nullcontext
+from dataclasses import dataclass
+from ipaddress import ip_network
+from pathlib import Path
+
+MARKER = "# Managed by NYC Mesh vpn-infra (vpn_mgt)"
+LEGACY_MARKER = "# Managed by ansible"
+VPN_NAME = re.compile(r"wg[A-Za-z0-9]{2,13}")
+LEGACY_NAME = re.compile(r"wg[A-Za-z0-9]+")
+STANZA = re.compile(r"^\s*iface[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)", re.MULTILINE)
+
+
+class ReconcileError(Exception):
+    pass
+
+
+def run(*args):
+    """Keep child output private, including ifup hooks and wg showconf."""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        raise ReconcileError(f"could not run {args[0]} for {args[-1]}") from None
+    if result.returncode:
+        raise ReconcileError(f"{args[0]} failed for {args[-1]} (exit {result.returncode})")
+    return result.stdout
+
+
+def fingerprint(metadata):
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_uid,
+        metadata.st_gid, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
+def kind(link):
+    return link.get("linkinfo", {}).get("info_kind")
+
+
+@dataclass
+class File:
+    path: Path
+    metadata: os.stat_result
+    content: str = ""
+
+    @classmethod
+    def read(cls, path):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        content = ""
+        if stat.S_ISREG(metadata.st_mode):
+            # O_NOFOLLOW keeps ownership checks from dereferencing a symlink.
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                if fingerprint(os.fstat(stream.fileno())) != fingerprint(metadata):
+                    raise ReconcileError("a configuration file changed during discovery; rerun reconciliation")
+                content = stream.read(1024 * 1024 + 1).decode("utf-8", errors="replace")
+                if len(content) > 1024 * 1024:
+                    raise ReconcileError("a configuration file exceeds the 1 MiB discovery limit")
+        return cls(path, metadata, content)
+
+    def has_marker(self, marker):
+        return self.content.splitlines()[:1] == [marker]
+
+    def matches(self, desired):
+        return self.content == desired and stat.S_IMODE(self.metadata.st_mode) == 0o600 and (
+            self.metadata.st_uid, self.metadata.st_gid
+        ) == (os.geteuid(), os.getegid())
+
+    def ensure_unchanged(self):
+        if fingerprint(self.path.lstat()) != fingerprint(self.metadata):
+            raise ReconcileError(f"{self.path.name} changed during reconciliation; rerun")
+
+
+def directory_files(directory):
+    if not os.path.lexists(directory):
+        return {}
+    if directory.is_symlink() or not directory.is_dir():
+        raise ReconcileError(f"{directory.name} must be a real configuration directory")
+    return {path.name: file for path in sorted(directory.iterdir()) if (file := File.read(path)) is not None}
+
+
+def owns_definition(file, name):
+    if not file or STANZA.findall(file.content) != [(name, "inet", "static")]:
+        return False
+    if file.has_marker(MARKER):
+        return True
+    lines = {line.strip() for line in file.content.splitlines()}
+    return file.has_marker(LEGACY_MARKER) and {
+        f"auto {name}", "pre-up ip link add $IFACE type wireguard",
+        "pre-up wg setconf $IFACE /etc/wireguard/$IFACE.conf", "post-down ip link del $IFACE",
+    } <= lines
+
+
+def wg_sections(content):
+    device, peers = {}, []
+    section = device
+    for line in content.splitlines():
+        line = line.partition("#")[0].strip()
+        if line == "[Peer]":
+            section = {}
+            peers.append(section)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            section[key.strip()] = value.strip()
+    return device, peers
+
+
+def owns_config(file, name, definition_owned):
+    if not file:
+        return False
+    if file.has_marker(MARKER):
+        return True
+    if not definition_owned or f"# {name[2:]}" not in file.content.splitlines():
+        return False
+    device, peers = wg_sections(file.content)
+    return device.keys() == {"PrivateKey", "ListenPort"} and len(peers) == 1 and (
+        {"PublicKey", "AllowedIPs", "PersistentKeepalive"} <= peers[0].keys()
+        <= {"PublicKey", "AllowedIPs", "PersistentKeepalive", "Endpoint"}
+    )
+
+
+def same_wg_settings(current, desired):
+    current_device, current_peers = wg_sections(current)
+    desired_device, desired_peers = wg_sections(desired)
+    if current_device != desired_device or len(current_peers) != 1:
+        return False
+
+    def settings(peer):
+        allowed = {ip_network(net.strip(), strict=False) for net in peer.get("AllowedIPs", "").split(",") if net.strip()}
+        return peer.get("PublicKey"), peer.get("PresharedKey"), allowed, peer.get("PersistentKeepalive", "0")
+
+    return settings(current_peers[0]) == settings(desired_peers[0])
+
+
+def stale_endpoint(current, persistent, desired):
+    _, desired_peers = wg_sections(desired)
+    endpoint = desired_peers[0].get("Endpoint")
+    if not endpoint:
+        return False
+    _, current_peers = wg_sections(current)
+    _, old_peers = wg_sections(persistent)
+    key = desired_peers[0]["PublicKey"]
+    return not any(p.get("PublicKey") == key and p.get("Endpoint") == endpoint for p in old_peers) or (
+        not any(p.get("PublicKey") == key and p.get("Endpoint") for p in current_peers)
+    )
+
+
+def addresses(link):
+    return {
+        f"{address['local']}/{address['prefixlen']}" for address in link.get("addr_info", [])
+        if address["family"] == "inet"
+    }
+
+
+@dataclass
+class Interface:
+    name: str
+    definition: File | None
+    config: File | None
+    link: dict
+    ifstate: str | None
+    owned_definition: bool
+    owned_config: bool
+    foreign_definition: bool
+
+    @property
+    def conflict(self):
+        return (
+            self.foreign_definition or (self.definition and not self.owned_definition)
+            or (self.link and kind(self.link) != "wireguard")
+            or (self.ifstate is not None and self.ifstate != self.name)
+        )
+
+
+@dataclass
+class Plan:
+    report: dict
+    desired: list
+    removals: list
+    blocked: bool
+
+
+class Reconciler:
+    def __init__(self, root=Path("/"), command=run):
+        self.etc = root / "etc"
+        self.interfaces_dir = self.etc / "network/interfaces.d"
+        self.config_dir = self.etc / "wireguard"
+        self.ifstate = root / "run/network/ifstate"
+        self.lock = root / "run/lock/vpn-mgt-reconcile.lock"
+        self.command = command
+
+    def links(self):
+        return {item["ifname"]: item for item in json.loads(self.command("ip", "-j", "-d", "address", "show"))}
+
+    def state(self):
+        # Reading ifstate avoids ifquery creating/locking state on a report run.
+        try:
+            lines = self.ifstate.read_text().splitlines()
+        except FileNotFoundError:
+            return {}
+        return dict(line.split("=", 1) for line in lines if "=" in line)
+
+    def discover(self, desired, protected):
+        definitions = directory_files(self.interfaces_dir)
+        configs = {name[:-5]: file for name, file in directory_files(self.config_dir).items() if name.endswith(".conf")}
+        live, state = self.links(), self.state()
+        references = {}
+        main = File.read(self.etc / "network/interfaces")
+        for file in [*definitions.values(), *([main] if main else [])]:
+            text = file.content
+            if stat.S_ISLNK(file.metadata.st_mode):
+                target = file.path.resolve()
+                if target.is_file():
+                    text = File.read(target).content
+            for name, _, _ in STANZA.findall(text):
+                references.setdefault(name, set()).add(file.path)
+        names = set(desired) | set(protected) | {name for name in live if kind(live[name]) == "wireguard"}
+        names |= {name for name in definitions.keys() | configs.keys() | references.keys() | state.keys()
+                  if LEGACY_NAME.fullmatch(name)}
+        for name in sorted(names):
+            definition, config = definitions.get(name), configs.get(name)
+            owned_definition = bool(LEGACY_NAME.fullmatch(name) and owns_definition(definition, name))
+            owned_config = bool(LEGACY_NAME.fullmatch(name) and owns_config(config, name, owned_definition))
+            yield Interface(
+                name, definition, config, live.get(name, {}), state.get(name), owned_definition, owned_config,
+                bool(references.get(name, set()) - {self.interfaces_dir / name}),
+            )
+
+    def plan(self, specifications, protected, mode, approved):
+        # The CLI performs full schema validation; reject empty or ambiguous input here too.
+        desired = {item["name"]: item for item in specifications}
+        if not desired or len(desired) != len(specifications) or any(not VPN_NAME.fullmatch(name) for name in desired):
+            raise ReconcileError("refusing reconciliation with an empty inventory or invalid or duplicate interface names")
+        report = {key: [] for key in ("create", "update", "remove", "preserve", "unchanged", "conflicts", "retained_live", "deferred")}
+        removals, changes = [], []
+        for iface in self.discover(desired, protected):
+            name = iface.name
+            if name in desired:
+                if iface.conflict or (iface.config and not iface.owned_config) or (
+                    (iface.link or iface.ifstate) and not (iface.owned_definition or iface.owned_config)
+                ):
+                    report["conflicts"].append(name)
+                    continue
+                spec = desired[name]
+                changes_for_peer = self.desired_changes(iface, spec)
+                if changes_for_peer:
+                    changes.append((iface, spec, changes_for_peer))
+                else:
+                    report["unchanged"].append(name)
+                continue
+            owned = iface.owned_definition or iface.owned_config
+            if name in protected or iface.conflict or (iface.config and not iface.owned_config) or not owned:
+                reason = "protected" if name in protected else "ownership uncertain or unmanaged"
+                report["preserve"].append({"name": name, "reason": reason, "live": bool(iface.link)})
+                if iface.link and (owned or name in protected):
+                    report["retained_live"].append(name)
+                continue
+            if mode != "off":
+                report["remove"].append({
+                    "name": name, "live": bool(iface.link), "ifupdown_state": iface.ifstate is not None,
+                    "definition": iface.owned_definition, "wireguard_config": iface.owned_config,
+                })
+            else:
+                report["preserve"].append({"name": name, "reason": "cleanup off", "live": bool(iface.link)})
+            if mode == "apply":
+                removals.append(iface)
+            elif iface.link:
+                report["retained_live"].append(name)
+
+        applicable_changes = []
+        for iface, spec, peer_changes in changes:
+            action = "update" if iface.link else "create"
+            if report["retained_live"] and "listen_port" in peer_changes:
+                action = "deferred"
+            else:
+                applicable_changes.append((iface, spec, peer_changes))
+            report[action].append({"name": iface.name, "changes": peer_changes})
+
+        limit = max(1, (len(desired) + len(report["remove"])) // 10)
+        unapproved = [item["name"] for item in report["remove"] if item["name"] not in approved]
+        report["removal_limit"] = limit
+        report["removal_guard"] = len(unapproved) > limit
+        return Plan(report, applicable_changes, removals, bool(report["conflicts"]) or (mode == "apply" and report["removal_guard"]))
+
+    def desired_changes(self, iface, spec):
+        changes = []
+        if not iface.definition or not iface.definition.matches(spec["definition"]):
+            changes.append("definition")
+        if not iface.config or not iface.config.matches(spec["config"]):
+            changes.append("wireguard_config")
+        desired_device, _ = wg_sections(spec["config"])
+        if not iface.link:
+            previous_device, _ = wg_sections(iface.config.content if iface.config else "")
+            if previous_device.get("ListenPort") != desired_device["ListenPort"]:
+                changes.append("listen_port")
+            return [*changes, "bring_up"]
+        if iface.link["mtu"] != spec["mtu"]:
+            changes.append("mtu")
+        if addresses(iface.link) != {spec["address"]}:
+            changes.append("address")
+        if "UP" not in iface.link["flags"]:
+            changes.append("link_up")
+        current = self.command("wg", "showconf", iface.name)
+        current_device, _ = wg_sections(current)
+        if current_device.get("ListenPort") != desired_device["ListenPort"]:
+            changes.append("listen_port")
+        if stale_endpoint(current, iface.config.content if iface.config else "", spec["config"]):
+            changes.append("endpoint")
+        if not same_wg_settings(current, spec["config"]):
+            changes.append("wireguard_runtime")
+        return changes
+
+    def clear_ifstate(self, name):
+        if name in self.state():
+            self.command("ifdown", "--no-scripts", "--interfaces", "/dev/null", name)
+            if name in self.state():
+                raise ReconcileError(f"ifupdown still records {name} after clearing stale state")
+
+    def retire(self, iface):
+        name = iface.name
+        for file in (iface.definition, iface.config):
+            if file:
+                file.ensure_unchanged()
+        live = self.links().get(name)
+        if live:
+            if not iface.link or kind(live) != "wireguard" or live["ifindex"] != iface.link["ifindex"]:
+                raise ReconcileError(f"{name} changed since discovery; rerun")
+            if iface.definition:
+                self.command("ifdown", "--force", "--interfaces", str(iface.definition.path), name)
+            else:
+                self.command("ip", "link", "delete", "dev", name)
+            if name in self.links():
+                raise ReconcileError(f"{name} is still in the kernel after teardown; configuration retained")
+        if VPN_NAME.fullmatch(name):
+            self.clear_ifstate(name)
+        for file in (iface.config, iface.definition):
+            if file:
+                file.ensure_unchanged()
+                file.path.unlink()
+
+    def persist(self, directory, filename, content, previous):
+        path = directory / filename
+        if previous:
+            previous.ensure_unchanged()
+            if previous.matches(content):
+                return
+        elif os.path.lexists(path):
+            raise ReconcileError(f"{filename} appeared since discovery; rerun")
+        self.atomic_write(directory, content, path)
+
+    def atomic_write(self, directory, content, destination=None):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, prefix=".vpn-mgt-", suffix=".conf", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                os.fchown(stream.fileno(), os.geteuid(), os.getegid())
+                stream.write(content)
+                stream.flush()
+                if destination:
+                    os.replace(temporary, destination)
+                else:
+                    return temporary
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        return destination
+
+    def bring_up(self, name):
+        self.clear_ifstate(name)
+        try:
+            self.command("ifup", "--interfaces", str(self.interfaces_dir / name), name)
+            live = self.links().get(name, {})
+            if kind(live) != "wireguard" or "UP" not in live.get("flags", []):
+                raise ReconcileError(f"ifup did not create an up WireGuard interface for {name}")
+        except ReconcileError as error:
+            # ifup can fail after pre-up has already created the link.
+            if kind(self.links().get(name, {})) == "wireguard":
+                try:
+                    self.command("ip", "link", "delete", "dev", name)
+                    self.clear_ifstate(name)
+                except ReconcileError as cleanup_error:
+                    raise ReconcileError(f"{error}; recovery also failed: {cleanup_error}") from None
+            raise
+
+    def converge(self, iface, spec, changes):
+        name = iface.name
+        for file in (iface.definition, iface.config):
+            if file:
+                file.ensure_unchanged()
+        live = self.links().get(name, {})
+        if live.get("ifindex") != iface.link.get("ifindex") or (live and kind(live) != "wireguard"):
+            raise ReconcileError(f"{name} changed since discovery; rerun")
+        if "bring_up" not in changes:
+            # Apply runtime changes before persisting them so an endpoint change can be retried.
+            if "wireguard_runtime" in changes or "endpoint" in changes:
+                content = spec["config"]
+                if "endpoint" not in changes:
+                    content = re.sub(r"^Endpoint[ \t]*=.*(?:\n|$)", "", content, flags=re.MULTILINE)
+                # WireGuard only clears manually added values when an explicit zero is supplied.
+                current_device, current_peers = wg_sections(self.command("wg", "showconf", name))
+                if "FwMark" in current_device:
+                    content = content.replace("[Interface]\n", "[Interface]\nFwMark = off\n", 1)
+                _, desired_peers = wg_sections(content)
+                if any(p.get("PublicKey") == desired_peers[0]["PublicKey"] and "PresharedKey" in p for p in current_peers):
+                    content = content.replace("[Peer]\n", "[Peer]\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", 1)
+                temporary = self.atomic_write(self.config_dir, content)
+                try:
+                    self.command("wg", "syncconf", name, str(temporary))
+                finally:
+                    temporary.unlink(missing_ok=True)
+            if "mtu" in changes:
+                self.command("ip", "link", "set", "dev", name, "mtu", str(spec["mtu"]))
+            if "address" in changes:
+                desired = spec["address"]
+                current = addresses(live)
+                # Linux cannot add a second prefix for an identical local address reliably.
+                same_local = {addr for addr in current - {desired} if addr.split("/")[0] == desired.split("/")[0]}
+                for address in sorted(same_local):
+                    self.command("ip", "address", "delete", address, "dev", name)
+                if desired not in current:
+                    self.command("ip", "address", "replace", desired, "dev", name)
+                for address in sorted(current - same_local - {desired}):
+                    self.command("ip", "address", "delete", address, "dev", name)
+            if "link_up" in changes:
+                self.command("ip", "link", "set", "dev", name, "up")
+        self.persist(self.config_dir, f"{name}.conf", spec["config"], iface.config)
+        self.persist(self.interfaces_dir, name, spec["definition"], iface.definition)
+        if "bring_up" in changes:
+            if name in self.links():
+                raise ReconcileError(f"{name} appeared since discovery; rerun")
+            self.bring_up(name)
+
+    def reconcile(self, specifications, protected, mode, approved, *, report_only=False, check_mode=False):
+        read_only = report_only or check_mode
+        # Serialize concurrent runs of this role. Report and check mode never create the lock file.
+        lock = nullcontext() if read_only else os.fdopen(
+            os.open(self.lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w"
+        )
+        with lock as handle:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ReconcileError("another VPN reconciliation is running; retry when it finishes") from None
+            plan = self.plan(specifications, protected, mode, approved)
+            changed = bool(plan.removals or plan.desired) and not plan.blocked and not report_only
+            if not (read_only or plan.blocked):
+                for iface in plan.removals:
+                    self.retire(iface)
+                for change in plan.desired:
+                    self.converge(*change)
+            return plan, changed

@@ -1,0 +1,62 @@
+---
+- name: Import the mesh_dns role from the nycmesh.common collection
+  ansible.builtin.include_role:
+    name: nycmesh.common.mesh_dns
+  vars:
+    extra_resolvers: "9.9.9.9"
+
+- name: Import the motd role from the nycmesh.common collection
+  ansible.builtin.include_role:
+    name: nycmesh.common.motd
+  vars:
+    github_repo: https://github.com/nycmeshnet/vpn-infra
+
+- name: Import the ssh_config role from the nycmesh.common collection
+  ansible.builtin.include_role:
+    name: nycmesh.common.ssh_config
+
+- name: Bind SSH to the management address
+  ansible.builtin.lineinfile:
+    dest: /etc/ssh/sshd_config
+    regexp: '^#?\s*ListenAddress\s'
+    line: 'ListenAddress {{ BIRD_ROUTER_ID }}'
+    state: present
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload VPN SSH
+
+- name: Start and enable sshd
+  ansible.builtin.service:
+    name: sshd
+    state: started
+    enabled: true
+
+- name: Converge the system interface definitions
+  ansible.builtin.include_tasks: system_interfaces.yaml
+  vars:
+    vpn_mgt_dummy: "{{ (vpn_mgt_system_links.stdout | from_json | selectattr('ifname', 'equalto', 'dummy0') | first) | default({}) }}"
+    vpn_mgt_dummy_ipv4: >-
+      {{ (vpn_mgt_dummy.addr_info | default([]) | selectattr('family', 'equalto', 'inet')
+          | map(attribute='local') | zip(vpn_mgt_dummy.addr_info | default([]) | selectattr('family', 'equalto', 'inet')
+          | map(attribute='prefixlen')) | map('join', '/')) | list }}
+
+- name: Report deferred routing and firewall changes
+  ansible.builtin.debug:
+    msg: "Keeping existing BIRD and firewall configuration for retained live VPN interfaces {{ vpn_mgt_reconciliation.report.retained_live | join(', ') }}"
+  when: vpn_mgt_reconciliation.report.retained_live | length > 0
+
+- name: Converge firewall and routing configuration
+  when: vpn_mgt_reconciliation.report.retained_live | length == 0
+  block:
+    - name: Create the directory for loaded service configuration checksums
+      ansible.builtin.file:
+        path: /run/vpn-mgt
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Configure netfilter
+      ansible.builtin.include_tasks: netfilter.yaml
+
+    - name: Configure BIRD
+      ansible.builtin.include_tasks: bird.yaml

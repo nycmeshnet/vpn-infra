@@ -31,7 +31,7 @@ protocol static {
 }
 
 protocol bfd {
-{% for wg_config in wireguard_configs %}
+{% for wg_config in vpn_mgt_inventory.wireguard_configs %}
 {% if wg_config.BFD_ENABLE is defined and wg_config.BFD_ENABLE %}
     interface "wg{{ wg_config.NAME }}" {
         interval {{ wg_config.BFD_INTERVAL | default("200ms") }};
@@ -62,14 +62,14 @@ protocol ospf v2 {
         interface "dummy*" {
             cost 10;
         };
-{% for wg_config in wireguard_configs %}
+{% for wg_config in vpn_mgt_inventory.wireguard_configs %}
 {% if wg_config.NEIGHBORS is defined %}
         interface "wg{{ wg_config.NAME }}" {
             cost {{ wg_config.COST | default(100) }};
             tx length {{ wg_config.TX_LENGTH | default(1420) }};
             type ptmp;
             {% if wg_config.BFD_ENABLE is defined %}
-            bfd {{  "yes" if (wg_config.BFD_ENABLE == true or wg_config.BFD_ENABLE == "yes") else "no" }};
+            bfd {{  "yes" if (wg_config.BFD_ENABLE) else "no" }};
             {% endif %}
             neighbors {
                 {{ wg_config.NEIGHBORS }};

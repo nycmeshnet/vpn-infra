@@ -1,22 +1,78 @@
-- name: Stat of system interface definition - before
-  ansible.builtin.stat:
-    path: "/etc/network/interfaces"
-  register: vpn_mgt_sys_interface_before
+---
+- name: Read public endpoint interface state
+  ansible.builtin.command: ip -j -d address show
+  changed_when: false
+  register: vpn_mgt_system_links
 
-- name: Copy system interface definition
+- name: Check the dummy endpoint interface type
+  ansible.builtin.assert:
+    that: not vpn_mgt_dummy or vpn_mgt_dummy.linkinfo.info_kind | default('') == 'dummy'
+    fail_msg: A non-dummy link is using the name dummy0.
+    quiet: true
+
+- name: Check the previous system interface definitions
+  ansible.builtin.stat:
+    path: /etc/network/interfaces
+    get_checksum: false
+  register: vpn_mgt_system_file
+
+- name: Require a regular system interface file when it already exists
+  ansible.builtin.assert:
+    that: not vpn_mgt_system_file.stat.exists or vpn_mgt_system_file.stat.isreg | default(false)
+    fail_msg: The system interface configuration path is not a regular file.
+    quiet: true
+
+- name: Read the previous managed public endpoint address
+  ansible.builtin.slurp:
+    src: /etc/network/interfaces
+  register: vpn_mgt_previous_system
+  no_log: true
+  when: vpn_mgt_dummy and vpn_mgt_system_file.stat.isreg | default(false)
+
+- name: Add the desired public address to the existing dummy0
+  ansible.builtin.command:
+    argv: [ip, address, replace, "{{ WG_PUBLIC_IP }}/32", dev, dummy0]
+  changed_when: true
+  when: vpn_mgt_dummy and (WG_PUBLIC_IP + '/32') not in vpn_mgt_dummy_ipv4
+
+- name: Enable the existing dummy0 link when down
+  ansible.builtin.command: ip link set dev dummy0 up
+  changed_when: true
+  when: vpn_mgt_dummy and 'UP' not in vpn_mgt_dummy.flags
+
+- name: Remove the previous managed public address after adding its replacement
+  ansible.builtin.command:
+    argv: [ip, address, delete, "{{ vpn_mgt_previous_public_ip }}", dev, dummy0]
+  changed_when: true
+  when:
+    - vpn_mgt_dummy
+    - vpn_mgt_previous_public_ip | length > 0
+    - vpn_mgt_previous_public_ip != WG_PUBLIC_IP + '/32'
+    - vpn_mgt_previous_public_ip in vpn_mgt_dummy_ipv4
+  vars:
+    vpn_mgt_previous_public_ip: >-
+      {{ (vpn_mgt_previous_system.content | default('') | b64decode
+          | regex_findall('(?m)^iface dummy0 inet manual\n(?:[ \t]+[^\n]+\n)*?[ \t]+up ip addr add ([0-9.]+/32) dev \$IFACE$')
+          | first) | default('') }}
+
+- name: Persist system interface definitions
   ansible.builtin.template:
-    src: ./templates/interfaces.j2
-    dest: "/etc/network/interfaces"
+    src: interfaces.j2
+    dest: /etc/network/interfaces
     owner: root
     group: root
     mode: "0600"
 
-- name: Stat of system interface definition - after
-  ansible.builtin.stat:
-    path: "/etc/network/interfaces"
-  register: vpn_mgt_sys_interface_after
+- name: Create the public VPN endpoint when dummy0 is missing
+  ansible.builtin.command: ifup --force dummy0
+  changed_when: true
+  when: not vpn_mgt_dummy
 
-- name: Bounce dummy0 interface if it anything changed
-  ansible.builtin.command:
-    cmd: "bash -c 'service networking reload;ifdown --force dummy0;ifup dummy0'"
-  when: (vpn_mgt_sys_interface_before.stat.checksum is not defined) or (vpn_mgt_sys_interface_before.stat.checksum != vpn_mgt_sys_interface_after.stat.checksum)
+- name: Verify the public VPN endpoint after creating dummy0
+  ansible.builtin.command: ip -j address show dev dummy0
+  changed_when: false
+  register: vpn_mgt_created_dummy
+  failed_when: >-
+    vpn_mgt_created_dummy.rc != 0 or WG_PUBLIC_IP not in
+    (vpn_mgt_created_dummy.stdout | from_json | map(attribute='addr_info') | flatten | map(attribute='local'))
+  when: not vpn_mgt_dummy
