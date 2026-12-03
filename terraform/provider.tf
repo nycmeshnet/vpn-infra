@@ -1,15 +1,17 @@
 terraform {
+  required_version = "= 1.17.3"
+
   backend "s3" {
     region = "us-east-1"
   }
   required_providers {
     ansible = {
       source  = "ansible/ansible"
-      version = "1.3.0"
+      version = "1.5.2"
     }
     proxmox = {
       source  = "telmate/proxmox"
-      version = "3.0.2-rc04"
+      version = "3.0.2-rc10"
     }
   }
 }
