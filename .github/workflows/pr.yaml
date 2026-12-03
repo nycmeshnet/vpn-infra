@@ -66,5 +66,6 @@ jobs:
         with:
           args: ""
           setup_python: "true"
+          python_version: "3.13"
           working_directory: "./ansible/"
-          requirements_file: ""
+          requirements_file: "roles/requirements.yml"

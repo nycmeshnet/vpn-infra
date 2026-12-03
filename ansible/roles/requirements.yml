@@ -1,8 +1,9 @@
 collections:
-  - name: cloud.terraform
-    version: 4.0.0
-  - name: nycmesh.common
-    source: git+https://github.com/nycmeshnet/nycmesh-ansible.git
+  # cloud.terraform includes the inventory plugin fix for Ansible core 2.22.
+  - name: https://github.com/ansible-collections/cloud.terraform.git
+    type: git
+    version: a488a0dc2dbd85ca43ec43f580a077255228c12a
+  - name: https://github.com/nycmeshnet/nycmesh-ansible.git
     type: git
     version: 7580002b26ed3d8fcd327c59a57f948124258f99
   - name: ansible.utils
