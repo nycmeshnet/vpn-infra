@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import fcntl
 import json
 import os
@@ -12,6 +14,7 @@ import tempfile
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -20,6 +23,8 @@ LEGACY_MARKER = "# Managed by ansible"
 VPN_NAME = re.compile(r"wg[A-Za-z0-9]{2,13}")
 LEGACY_NAME = re.compile(r"wg[A-Za-z0-9]+")
 STANZA = re.compile(r"^\s*iface[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)", re.MULTILINE)
+VPN_PORT_RULE = re.compile(r"^-A INPUT -p udp -m state --state NEW --dport (\d+) -j ACCEPT$", re.MULTILINE)
+BIRD_PEER = re.compile(r'^[ \t]+interface "([^"]+)" \{(?:[^{}]|\{[^{}]*\})*\};[ \t]*\n', re.MULTILINE)
 
 
 class ReconcileError(Exception):
@@ -135,6 +140,17 @@ def owns_config(file, name, definition_owned):
 def same_wg_settings(current, desired):
     current_device, current_peers = wg_sections(current)
     desired_device, desired_peers = wg_sections(desired)
+    # WireGuard clears/sets the scalar's fixed bits when storing the private key.
+    # Compare the stored representation even for keys supplied outside wg genkey.
+    private_key = desired_device.get("PrivateKey", "")
+    try:
+        scalar = bytearray(base64.b64decode(private_key, validate=True))
+    except binascii.Error:
+        scalar = None
+    if scalar and len(scalar) == 32 and any(scalar):
+        scalar[0] &= 248
+        scalar[31] = (scalar[31] & 127) | 64
+        desired_device["PrivateKey"] = base64.b64encode(scalar).decode("ascii")
     if current_device != desired_device or len(current_peers) != 1:
         return False
 
@@ -192,6 +208,56 @@ class Plan:
     removals: list
     blocked: bool
     renames: dict | None = None
+    retained: list | None = None
+
+
+def merge_firewall(desired, current, ports):
+    # The managers of both configurations use the same filter layout. Protect
+    # custom policy by refusing to guess what an unknown rule admits.
+    def base_rules(text):
+        rules = VPN_PORT_RULE.sub("", text)
+        rules = re.sub(r"(?<=^-A INPUT -s 10\.70\.90\.53/32 -d )[0-9./]+(?= -j ACCEPT$)",
+                       "<management-address>", rules, flags=re.MULTILINE)
+        rules = re.sub(r"(?<=^-A FORWARD -d )[0-9./]+(?= -j ACCEPT$)", "<vpn-range>", rules, flags=re.MULTILINE)
+        return [line.strip() for line in rules.splitlines() if line.strip() and not line.startswith("#")]
+
+    if base_rules(current) != base_rules(desired):
+        raise ReconcileError("existing IPv4 firewall layout differs from the role's filter layout")
+    previous = {int(port) for port in VPN_PORT_RULE.findall(current)}
+    configured = {int(port) for port in VPN_PORT_RULE.findall(desired)}
+    extra = sorted((ports & previous) - configured)
+    anchor = "-A INPUT -p udp -m udp --dport 33434:33474"
+    return desired.replace(anchor, "".join(f"-A INPUT -p udp -m state --state NEW --dport {port} -j ACCEPT\n"
+                                          for port in extra) + anchor, 1)
+
+
+def merge_bird(desired, current, names):
+    held = {}
+    boundaries = [match.start() for match in re.finditer(r"(?m)^protocol (?:bfd|ospf v2) \{", current)]
+    if len(boundaries) != 2 or not current.startswith("protocol bfd", boundaries[0]):
+        raise ReconcileError("existing BIRD configuration has an unexpected BFD or OSPF layout")
+    for match in BIRD_PEER.finditer(current):
+        name = match[1]
+        if name in names:
+            if match.start() < boundaries[0]:
+                raise ReconcileError(f"unexpected placement of the BIRD definition for {name}")
+            protocol = "bfd" if match.start() < boundaries[1] else "ospf"
+            if (protocol, name) in held:
+                raise ReconcileError(f"multiple BIRD definitions for {name}")
+            held[protocol, name] = match[0]
+    remainder = BIRD_PEER.sub(lambda match: "" if match[1] in names else match[0], current)
+    remainder = re.sub(r"(?m)#.*$", "", remainder)
+    selectors = re.findall(r'^\s*interface\s+([^\n{]+)', remainder, re.MULTILINE)
+    if re.search(r"(?m)^\s*include\s", remainder) or any(
+        fnmatchcase(name, pattern) for name in names
+        for selector in selectors for pattern in re.findall(r'"([^"]+)"', selector)
+    ) or any(re.search(rf"\b{re.escape(name)}\b", remainder) for name in names):
+        raise ReconcileError("existing BIRD configuration has additional directives that can match retained interfaces")
+    bfd = "".join(block for (protocol, _), block in sorted(held.items()) if protocol == "bfd")
+    ospf = "".join(block for (protocol, _), block in sorted(held.items()) if protocol == "ospf")
+    return desired.replace("protocol bfd {\n", "protocol bfd {\n" + bfd, 1).replace(
+        '        interface "dummy*" {\n', ospf + '        interface "dummy*" {\n', 1
+    )
 
 
 class Reconciler:
@@ -245,8 +311,8 @@ class Reconciler:
         desired = {item["name"]: item for item in specifications}
         if not desired or len(desired) != len(specifications) or any(not VPN_NAME.fullmatch(name) for name in desired):
             raise ReconcileError("refusing reconciliation with an empty inventory or invalid or duplicate interface names")
-        report = {key: [] for key in ("create", "update", "remove", "preserve", "unchanged", "conflicts", "retained_live", "deferred")}
-        removals, changes = [], []
+        report = {key: [] for key in ("create", "update", "remove", "preserve", "unchanged", "conflicts", "retained_live")}
+        removals, changes, retained = [], [], []
         interfaces = list(self.discover(desired, protected))
         for iface in interfaces:
             name = iface.name
@@ -267,8 +333,10 @@ class Reconciler:
             if name in protected or iface.conflict or (iface.config and not iface.owned_config) or not owned:
                 reason = "protected" if name in protected else "ownership uncertain or unmanaged"
                 report["preserve"].append({"name": name, "reason": reason, "live": bool(iface.link)})
-                if iface.link and (owned or name in protected):
+                if kind(iface.link) == "wireguard":
                     report["retained_live"].append(name)
+                if kind(iface.link) == "wireguard" or (iface.owned_config and iface.owned_definition):
+                    retained.append(iface)
                 continue
             if mode != "off":
                 report["remove"].append({
@@ -279,8 +347,11 @@ class Reconciler:
                 report["preserve"].append({"name": name, "reason": "cleanup off", "live": bool(iface.link)})
             if mode == "apply":
                 removals.append(iface)
-            elif iface.link:
-                report["retained_live"].append(name)
+            else:
+                if iface.link or (iface.owned_config and iface.owned_definition):
+                    retained.append(iface)
+                if iface.link:
+                    report["retained_live"].append(name)
 
         for iface, spec, peer_changes in changes:
             action = "update" if iface.link else "create"
@@ -300,7 +371,39 @@ class Reconciler:
         ordered = self.order_port_moves(changes, interfaces, removals, renames, report["conflicts"])
         report["temporary_ports"] = [iface.name for iface, _, flags in ordered if flags == ["temporary_port"]]
         report["rename"] = [{"from": source.name, "to": target} for target, source in renames.items()]
-        return Plan(report, ordered, removals, bool(report["conflicts"]), renames)
+        return Plan(report, ordered, removals, bool(report["conflicts"]), renames, retained)
+
+    def shared_policy(self, policy, retained):
+        if retained:
+            names = {iface.name for iface in retained}
+            ports = set()
+            for iface in retained:
+                contents = []
+                if iface.owned_config:
+                    contents.append(iface.config.content)
+                if iface.link:
+                    contents.append(self.command("wg", "showconf", iface.name))
+                for content in contents:
+                    device, _ = wg_sections(content)
+                    if device.get("ListenPort"):
+                        ports.add(int(device["ListenPort"]))
+            firewall = File.read(self.etc / "iptables/rules.v4")
+            bird = File.read(self.etc / "bird/bird.conf")
+            try:
+                if not all(file and stat.S_ISREG(file.metadata.st_mode) for file in (firewall, bird)):
+                    raise ReconcileError("a previous regular firewall or BIRD configuration is missing")
+                policy = {
+                    "firewall": merge_firewall(policy["firewall"], firewall.content, ports),
+                    "bird": merge_bird(policy["bird"], bird.content, names),
+                }
+            except ReconcileError as error:
+                raise ReconcileError(f"cannot safely preserve {', '.join(sorted(names))}: {error}") from None
+        for name, argv in (("firewall", ("/sbin/iptables-restore", "--test")), ("bird", ("/usr/sbin/bird", "-p", "-c"))):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.lock.parent) as temporary:
+                temporary.write(policy[name])
+                temporary.flush()
+                self.command(*argv, temporary.name)
+        return policy
 
     def find_renames(self, changes, removals, conflicts):
         replacements = {wg_sections(spec["config"])[1][0]["PublicKey"]: iface.name
@@ -327,17 +430,28 @@ class Reconciler:
         old_names = {source.name: target for target, source in renames.items()}
         retired = {iface.name for iface in removals} - old_names.keys()
         occupied = {}
+        wireguard_ports = set()
         for iface in interfaces:
-            if kind(iface.link) == "wireguard" and iface.name not in retired:
+            if kind(iface.link) == "wireguard":
                 device, _ = wg_sections(self.command("wg", "showconf", iface.name))
                 if device.get("ListenPort"):
-                    occupied[int(device["ListenPort"])] = old_names.get(iface.name, iface.name)
+                    port = int(device["ListenPort"])
+                    wireguard_ports.add(port)
+                    if iface.name not in retired:
+                        occupied[port] = old_names.get(iface.name, iface.name)
+        other_listeners = set()
+        for line in self.command("ss", "-H", "-l", "-u", "-n").splitlines():
+            port = line.split()[3].rsplit(":", 1)[-1]
+            if port.isdecimal() and int(port) not in wireguard_ports:
+                other_listeners.add(int(port))
         targets = {name: int(wg_sections(spec["config"])[0]["ListenPort"])
                    for name, (_, spec, _) in pending.items()}
         for name, port in targets.items():
             holder = occupied.get(port)
             if holder and holder != name and holder not in pending:
                 conflicts.append(f"{name}: UDP port {port} is held by {holder}")
+            elif port in other_listeners:
+                conflicts.append(f"{name}: UDP port {port} is held by another listener")
         if conflicts:
             return changes
         ordered = [change for change in changes if change[0].name not in pending]
@@ -572,8 +686,8 @@ class Reconciler:
             for file in (iface.definition, iface.config):
                 if file:
                     file.ensure_unchanged()
-        self.take_down(source)
         try:
+            self.take_down(source)
             self.converge(target, spec, changes)
         except (OSError, ReconcileError):
             # Keep the source files in place until the replacement is verified.
@@ -626,12 +740,15 @@ class Reconciler:
                         raise ReconcileError(f"reconciliation failed and could not restore the port for {iface.name}; rerun") from error
             raise
 
-    def reconcile(self, specifications, protected, mode, approved, *, report_only=False, check_mode=False):
+    def reconcile(self, specifications, protected, mode, approved, *, report_only=False, check_mode=False,
+                  shared_policy=None):
         read_only = report_only or check_mode
         with self.operation_lock(read_only) as handle:
             self.take_lock(handle)
             plan = self.plan(specifications, protected, mode, approved)
             changed = bool(plan.removals or plan.desired) and not plan.blocked and not report_only
             if not (read_only or plan.blocked):
+                if shared_policy is not None:
+                    shared_policy.update(self.shared_policy(shared_policy, plan.retained))
                 self.apply_changes(plan)
             return plan, changed

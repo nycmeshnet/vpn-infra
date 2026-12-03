@@ -47,6 +47,9 @@ options:
     type: list
     elements: str
     default: []
+  shared_policy:
+    description: Rendered IPv4 firewall and BIRD policy to validate and supplement for retained peers.
+    type: dict
   bounce_inactive:
     description: Restore missing or bounce inactive interfaces with verified managed files.
     type: bool
@@ -65,6 +68,10 @@ EXAMPLES = r'''
 '''
 
 RETURN = r'''
+shared_policy:
+  description: Validated policy including retained peer settings.
+  type: dict
+  returned: successful normal reconciliation
 report:
   description: Planned changes and preserved interfaces, without credential data.
   type: dict
@@ -87,6 +94,7 @@ def main():
             "protected": {"type": "list", "elements": "str", "default": []},
             "cleanup": {"type": "str", "choices": ["off", "report", "apply"], "default": "report"},
             "approved_removals": {"type": "list", "elements": "str", "default": []},
+            "shared_policy": {"type": "dict"},
             "bounce_inactive": {"type": "bool", "default": False},
             "report_only": {"type": "bool", "default": False},
         },
@@ -105,7 +113,7 @@ def main():
         else:
             plan, changed = reconciler.reconcile(
                 module.params["peers"], module.params["protected"], module.params["cleanup"],
-                module.params["approved_removals"], **options,
+                module.params["approved_removals"], shared_policy=module.params["shared_policy"], **options,
             )
     except ReconcileError as error:
         module.fail_json(msg=str(error), vpn_error=str(error))
@@ -114,9 +122,9 @@ def main():
         message = "Could not read or update VPN state; check configuration paths, permissions and system tools."
         module.fail_json(msg=message, vpn_error=message)
     if plan.blocked and not (module.params["report_only"] or module.check_mode):
-        message = "Reconciliation blocked by an ownership conflict or the removal limit"
+        message = "Reconciliation blocked by conflicts or the removal limit"
         module.fail_json(msg=message, vpn_error=message, report=plan.report)
-    module.exit_json(changed=changed, report=plan.report)
+    module.exit_json(changed=changed, report=plan.report, shared_policy=module.params["shared_policy"])
 
 
 if __name__ == "__main__":

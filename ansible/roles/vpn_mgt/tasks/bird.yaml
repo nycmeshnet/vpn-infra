@@ -1,7 +1,7 @@
 ---
 - name: Copy and validate BIRD configuration
-  ansible.builtin.template:
-    src: bird.conf.j2
+  ansible.builtin.copy:
+    content: "{{ vpn_mgt_reconciliation.shared_policy.bird }}"
     dest: /etc/bird/bird.conf
     owner: root
     group: root

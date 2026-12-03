@@ -5,6 +5,7 @@
     protected: "{{ vpn_mgt_inventory.wireguard_protected_interfaces | default([]) }}"
     cleanup: "{{ vpn_mgt_cleanup }}"
     approved_removals: "{{ vpn_mgt_cleanup_approved }}"
+    shared_policy: "{{ vpn_mgt_desired_policy | default(omit) }}"
     bounce_inactive: "{{ vpn_mgt_bounce_inactive | default(false) }}"
     report_only: "{{ vpn_mgt_report_only }}"
   register: vpn_mgt_reconciliation

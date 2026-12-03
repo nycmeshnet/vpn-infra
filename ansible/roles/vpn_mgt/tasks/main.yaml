@@ -18,6 +18,11 @@
 
 - name: Apply peer reconciliation
   ansible.builtin.import_tasks: apply_reconciliation.yaml
+  vars:
+    vpn_mgt_render_services: "{{ not (vpn_mgt_report_only | bool or ansible_check_mode) }}"
+    vpn_mgt_desired_policy: >-
+      {{ {'firewall': lookup('ansible.builtin.template', 'netfilter.j2'),
+          'bird': lookup('ansible.builtin.template', 'bird.conf.j2')} if vpn_mgt_render_services else omit }}
 
 - name: Converge VPN server services
   ansible.builtin.include_tasks: services.yaml

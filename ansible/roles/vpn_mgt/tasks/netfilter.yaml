@@ -1,7 +1,7 @@
 ---
 - name: Copy and validate firewall configuration
-  ansible.builtin.template:
-    src: netfilter.j2
+  ansible.builtin.copy:
+    content: "{{ vpn_mgt_reconciliation.shared_policy.firewall }}"
     dest: /etc/iptables/rules.v4
     owner: root
     group: root
@@ -9,9 +9,45 @@
     validate: /sbin/iptables-restore --test %s
   register: vpn_mgt_firewall_template
 
-- name: Converge the active netfilter configuration
-  ansible.builtin.include_tasks: reload_shared.yaml
+- name: Inspect the active IPv4 filter table
+  ansible.builtin.command: /sbin/iptables-save -t filter
+  changed_when: false
+  register: vpn_mgt_filter_before
+
+- name: Check for a recorded firewall load
+  ansible.builtin.stat:
+    path: /run/vpn-mgt/netfilter
+    get_checksum: false
+  register: vpn_mgt_filter_stamp
+
+- name: Read the recorded firewall file and active rules checksums
+  ansible.builtin.slurp:
+    src: /run/vpn-mgt/netfilter
+  when: vpn_mgt_filter_stamp.stat.isreg | default(false)
+  register: vpn_mgt_filter_last_loaded
+
+- name: Restore the IPv4 filter table when its configuration or active rules have drifted
+  when: (vpn_mgt_filter_last_loaded.content | default('') | b64decode | trim) != vpn_mgt_expected_stamp
   vars:
-    vpn_mgt_shared_service: netfilter
-    vpn_mgt_shared_checksum: "{{ vpn_mgt_firewall_template.checksum }}"
-    vpn_mgt_shared_reload: [/sbin/iptables-restore, /etc/iptables/rules.v4]
+    vpn_mgt_filter_counter_pattern: '(?m)^#[^\n]*(?:\n|$)|(?<= )\[\d+:\d+\]$'
+    vpn_mgt_filter_before_checksum: "{{ vpn_mgt_filter_before.stdout | regex_replace(vpn_mgt_filter_counter_pattern, '') | hash('sha256') }}"
+    vpn_mgt_expected_stamp: "{{ vpn_mgt_firewall_template.checksum }} {{ vpn_mgt_filter_before_checksum }}"
+  block:
+    - name: Load the validated IPv4 firewall
+      ansible.builtin.command: /sbin/iptables-restore /etc/iptables/rules.v4
+      changed_when: true
+
+    - name: Read the loaded IPv4 filter table
+      ansible.builtin.command: /sbin/iptables-save -t filter
+      changed_when: false
+      register: vpn_mgt_filter_after
+
+    - name: Record the loaded firewall file and active rules checksums
+      ansible.builtin.copy:
+        content: >-
+          {{ vpn_mgt_firewall_template.checksum }}
+          {{ vpn_mgt_filter_after.stdout | regex_replace(vpn_mgt_filter_counter_pattern, '') | hash('sha256') }}
+        dest: /run/vpn-mgt/netfilter
+        owner: root
+        group: root
+        mode: "0600"

@@ -1,0 +1,36 @@
+---
+- name: Discover available resolver services
+  ansible.builtin.service_facts:
+
+- name: Configure systemd-resolved when installed
+  when: "'systemd-resolved.service' in ansible_facts.services"
+  block:
+    - name: Set DNS and disable multicast name resolution
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/resolved.conf
+        regexp: '^#?\s*{{ item.key }}='
+        line: "{{ item.key }}={{ item.value }}"
+        insertafter: '^\[Resolve\]'
+      loop:
+        - {key: DNS, value: "10.10.10.10 10.10.10.11 9.9.9.9"}
+        - {key: LLMNR, value: "no"}
+        - {key: MulticastDNS, value: "no"}
+      notify: Restart the VPN resolver
+
+    - name: Start and enable systemd-resolved
+      ansible.builtin.systemd_service:
+        name: systemd-resolved
+        state: started
+        enabled: true
+
+- name: Persist the resolver list when systemd-resolved is unavailable
+  ansible.builtin.copy:
+    content: |
+      nameserver 10.10.10.10
+      nameserver 10.10.10.11
+      nameserver 9.9.9.9
+    dest: /etc/resolv.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: "'systemd-resolved.service' not in ansible_facts.services"

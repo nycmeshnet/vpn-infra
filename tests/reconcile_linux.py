@@ -69,16 +69,31 @@ def smoke():
     assert "127.0.0.1:55504" in reconciler.command("wg", "show", "wgfirst", "endpoints")
     assert reconciler.reconcile([modified, second], (), "apply", ())[1] is False
 
+    reconciler.clear_ifstate("wgfirst")
+    assert "wgfirst" not in reconciler.state()
+    assert reconciler.reconcile([modified, second], (), "apply", ())[1] is True
+    assert reconciler.state()["wgfirst"] == "wgfirst"
+    assert reconciler.links()["wgfirst"]["ifindex"] == first_ifindex
+    reconciler.command("ifup", "--all")
+
+    first_swapped = dict(modified, config=modified["config"].replace("55501", "55502"))
+    second_swapped = dict(second, config=second["config"].replace("55502", "55501"))
+    assert reconciler.reconcile([first_swapped, second_swapped], (), "apply", ())[1] is True
+    assert reconciler.command("wg", "show", "wgfirst", "listen-port").strip() == "55502"
+    assert reconciler.command("wg", "show", "wgsecond", "listen-port").strip() == "55501"
+    assert reconciler.reconcile([first_swapped, second_swapped], (), "apply", ())[1] is False
+    assert reconciler.reconcile([modified, second], (), "apply", ())[1] is True
+
     reconciler.command("ip", "link", "delete", "dev", "wgfirst")
     assert "wgfirst" in reconciler.state()
     assert reconciler.reconcile([modified, second], (), "apply", ())[1] is True
     assert "wgfirst" in reconciler.links()
     reconciler.command("ip", "link", "add", "dev", "wgmanual", "type", "wireguard")
     plan, changed = reconciler.reconcile([modified], (), "report", ())
-    assert changed is False and plan.report["retained_live"] == ["wgsecond"]
+    assert changed is False and plan.report["retained_live"] == ["wgmanual", "wgsecond"]
     assert reconciler.reconcile([modified], (), "apply", ())[1] is True
     assert reconciler.links().keys() == {"lo", "wgfirst", "wgmanual"}
-    assert reconciler.state() == {"wgfirst": "wgfirst"}
+    assert {name: value for name, value in reconciler.state().items() if name != "lo"} == {"wgfirst": "wgfirst"}
     assert not (reconciler.config_dir / "wgsecond.conf").exists()
     assert not (reconciler.interfaces_dir / "wgsecond").exists()
     assert reconciler.reconcile([modified], (), "apply", ())[1] is False

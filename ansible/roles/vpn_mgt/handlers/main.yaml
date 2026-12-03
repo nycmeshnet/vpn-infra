@@ -3,3 +3,8 @@
   ansible.builtin.service:
     name: sshd
     state: reloaded
+
+- name: Restart the VPN resolver
+  ansible.builtin.systemd_service:
+    name: systemd-resolved
+    state: restarted

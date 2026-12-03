@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -12,6 +13,9 @@ from vpn_reconcile import (
     MARKER,
     ReconcileError,
     Reconciler,
+    merge_bird,
+    merge_firewall,
+    same_wg_settings,
     wg_sections,
 )
 
@@ -46,6 +50,56 @@ PersistentKeepalive = 25
     return {"name": name, "address": address, "mtu": mtu, "definition": definition, "config": config}
 
 
+class SharedPolicyTests(unittest.TestCase):
+    def test_wireguard_normalizes_private_key_before_comparing_runtime(self):
+        raw = bytearray(range(1, 33))
+        desired = specification()["config"].replace(SYNTHETIC_KEY, base64.b64encode(raw).decode("ascii"))
+        raw[0] &= 248
+        raw[31] = (raw[31] & 127) | 64
+        current = specification()["config"].replace(SYNTHETIC_KEY, base64.b64encode(raw).decode("ascii"))
+        self.assertTrue(same_wg_settings(current, desired))
+        self.assertFalse(same_wg_settings(current, desired.replace("ListenPort = 51820", "ListenPort = 51821")))
+
+    def test_include_only_the_retained_firewall_ports(self):
+        base = """*filter
+:INPUT DROP [0:0]
+-A INPUT -p udp -m udp --dport 33434:33474 -j REJECT --reject-with icmp-port-unreachable
+COMMIT
+"""
+        before = base.replace("-A INPUT", "-A INPUT -p udp -m state --state NEW --dport 51803 -j ACCEPT\n"
+                              "-A INPUT -p udp -m state --state NEW --dport 51822 -j ACCEPT\n-A INPUT", 1)
+        desired = base.replace("-A INPUT", "-A INPUT -p udp -m state --state NEW --dport 55555 -j ACCEPT\n-A INPUT", 1)
+        merged = merge_firewall(desired, before, {51803})
+        self.assertIn("--dport 51803 -j ACCEPT", merged)
+        self.assertIn("--dport 55555 -j ACCEPT", merged)
+        self.assertNotIn("--dport 51822 -j ACCEPT", merged)
+        with self.assertRaises(ReconcileError):
+            merge_firewall(desired, before.replace(":INPUT DROP", ":INPUT ACCEPT"), {51803})
+
+    def test_preserve_held_bird_blocks_and_reject_an_ambiguous_selector(self):
+        desired = """protocol bfd {
+}
+protocol ospf v2 {
+    area 0 {
+        interface "dummy*" {
+            cost 10;
+        };
+    };
+}
+"""
+        bfd = '        interface "wgsn3" {\n        interval 200ms;\n    };\n'
+        ospf = '        interface "wgsn3" {\n            neighbors {\n                10.70.183.1;\n            };\n        };\n'
+        previous = desired.replace("protocol bfd {\n", "protocol bfd {\n" + bfd).replace(
+            '        interface "dummy*"', ospf + '        interface "dummy*"')
+        previous += ospf.replace("wgsn3", "wgretired")
+        merged = merge_bird(desired, previous, {"wgsn3"})
+        self.assertIn(bfd, merged)
+        self.assertIn(ospf, merged)
+        self.assertNotIn("wgretired", merged)
+        with self.assertRaises(ReconcileError):
+            merge_bird(desired, previous.replace('"dummy*"', '"wg*"'), {"wgsn3"})
+
+
 class FakeNetwork:
     """Run reconciliation against temporary files and modeled kernel/ifupdown state."""
 
@@ -59,6 +113,7 @@ class FakeNetwork:
         self.configs = {}
         self.commands = []
         self.sync_contents = []
+        self.listeners = ""
         self.fail_up = self.fail_down = self.noop_down = self.fail_sync = False
 
     def add_link(self, spec, *, kind="wireguard", state=True):
@@ -91,6 +146,8 @@ class FakeNetwork:
             return json.dumps(list(self.links.values()))
         if argv[:2] == ("wg", "showconf"):
             return self.configs[argv[-1]]
+        if argv[0] == "ss":
+            return self.listeners
         self.commands.append(argv)
         name = argv[-1]
         if argv[0] == "ifup":
@@ -256,7 +313,7 @@ class ReconcileTests(unittest.TestCase):
         self.write(self.role.interfaces_dir / "README", "manual data")
         plan, changed = self.reconcile(protected=("wgsn10", "wgsn11"), approved=("wgsn10", "wgsn11"))
         self.assertFalse(changed)
-        self.assertEqual(plan.report["retained_live"], ["wgsn10", "wgsn11"])
+        self.assertEqual(plan.report["retained_live"], ["wgmanual", "wgruntime", "wgsn10", "wgsn11"])
         self.assertEqual(len(self.network.links), 5)
         self.assertEqual(self.network.commands, [])
         self.assertTrue((self.role.config_dir / "wgsymlink.conf").is_symlink())
@@ -315,6 +372,11 @@ class ReconcileTests(unittest.TestCase):
         self.assertIn("51810 is held by wgsn10", plan.report["conflicts"][0])
         self.assertEqual(self.network.commands, [])
         compatible = specification(port=51899)
+        self.network.listeners = "UNCONN 0 0 0.0.0.0:51899 0.0.0.0:*"
+        plan, changed = self.role.reconcile([compatible], ("wgsn10",), "apply", ())
+        self.assertFalse(changed)
+        self.assertIn("51899 is held by another listener", plan.report["conflicts"][0])
+        self.network.listeners = ""
         self.assertTrue(self.role.reconcile([compatible], ("wgsn10",), "apply", ())[1])
 
     def test_chained_port_moves_and_swaps(self):
