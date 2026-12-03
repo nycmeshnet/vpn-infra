@@ -16,27 +16,8 @@
       - tcpdump
   when: not (vpn_mgt_report_only | bool or ansible_check_mode)
 
-- name: Reconcile WireGuard interfaces and persistent configuration
-  vpn_mgt_reconcile:
-    peers: "{{ vpn_mgt_rendered_peers }}"
-    protected: "{{ vpn_mgt_inventory.wireguard_protected_interfaces | default([]) }}"
-    cleanup: "{{ vpn_mgt_cleanup }}"
-    approved_removals: "{{ vpn_mgt_cleanup_approved }}"
-    report_only: "{{ vpn_mgt_report_only }}"
-  register: vpn_mgt_reconciliation
-  no_log: true
-  ignore_errors: true
-  diff: false
-
-- name: Report WireGuard reconciliation plan
-  ansible.builtin.debug:
-    var: vpn_mgt_reconciliation.report
-  when: vpn_mgt_reconciliation.report is defined
-
-- name: Surface reconciliation failures without module arguments
-  ansible.builtin.fail:
-    msg: "{{ vpn_mgt_reconciliation.vpn_error | default('WireGuard reconciliation failed') }}"
-  when: vpn_mgt_reconciliation is failed
+- name: Apply peer reconciliation
+  ansible.builtin.import_tasks: apply_reconciliation.yaml
 
 - name: Converge VPN server services
   ansible.builtin.include_tasks: services.yaml

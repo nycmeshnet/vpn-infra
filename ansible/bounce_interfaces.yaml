@@ -1,44 +1,8 @@
 - name: Bounce inactive interfaces
   hosts: vpn_mgt
   become: true
-  vars_files:
-    - wireguard.yaml
   tasks:
-    - name: Restore or bounce an inactive WireGuard interface
-      ansible.builtin.command:
-        argv:
-          - /bin/bash
-          - -c
-          - |
-            set -euo pipefail
-            interface=$1
-            if [[ ! $interface =~ ^wg[a-zA-Z0-9]{2,13}$ ]]; then
-              printf 'Invalid VPN interface name\n' >&2
-              exit 1
-            fi
-            interfaces=$(wg show interfaces)
-            if [[ " $interfaces " == *" $interface "* ]]; then
-              handshakes=$(wg show "$interface" latest-handshakes)
-              last=$(awk '$2 > newest { newest = $2 } END { print newest + 0 }' <<< "$handshakes")
-              current=$(date +%s)
-              age=$((current - last))
-              if (( last > 0 && age >= -300 && age <= 300 )); then
-                exit 0
-              fi
-              ifdown --force "$interface"
-              interfaces=$(wg show interfaces)
-              if [[ " $interfaces " == *" $interface "* ]]; then
-                printf 'Interface remains in the kernel after ifdown\n' >&2
-                exit 1
-              fi
-            fi
-            ifup --force "$interface"
-            wg show "$interface" listen-port >/dev/null
-            printf 'restored\n'
-          - bounce-interface
-          - "wg{{ item.NAME }}"
-      loop: "{{ wireguard_configs }}"
-      loop_control:
-        label: "wg{{ item.NAME }}"
-      register: bounce_result
-      changed_when: bounce_result.stdout == 'restored'
+    - name: Bounce inactive managed peers
+      ansible.builtin.import_role:
+        name: vpn_mgt
+        tasks_from: bounce

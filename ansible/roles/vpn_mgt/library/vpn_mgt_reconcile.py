@@ -47,6 +47,10 @@ options:
     type: list
     elements: str
     default: []
+  bounce_inactive:
+    description: Restore missing or bounce inactive interfaces with verified managed files.
+    type: bool
+    default: false
   report_only:
     description: Perform discovery and planning without making changes.
     type: bool
@@ -83,6 +87,7 @@ def main():
             "protected": {"type": "list", "elements": "str", "default": []},
             "cleanup": {"type": "str", "choices": ["off", "report", "apply"], "default": "report"},
             "approved_removals": {"type": "list", "elements": "str", "default": []},
+            "bounce_inactive": {"type": "bool", "default": False},
             "report_only": {"type": "bool", "default": False},
         },
         supports_check_mode=True,
@@ -93,10 +98,15 @@ def main():
         Reconciler,
     )
     try:
-        plan, changed = Reconciler().reconcile(
-            module.params["peers"], module.params["protected"], module.params["cleanup"],
-            module.params["approved_removals"], report_only=module.params["report_only"], check_mode=module.check_mode,
-        )
+        reconciler = Reconciler()
+        options = {"report_only": module.params["report_only"], "check_mode": module.check_mode}
+        if module.params["bounce_inactive"]:
+            plan, changed = reconciler.bounce(module.params["peers"], **options)
+        else:
+            plan, changed = reconciler.reconcile(
+                module.params["peers"], module.params["protected"], module.params["cleanup"],
+                module.params["approved_removals"], **options,
+            )
     except ReconcileError as error:
         module.fail_json(msg=str(error), vpn_error=str(error))
     except (OSError, ValueError, KeyError, TypeError, IndexError):

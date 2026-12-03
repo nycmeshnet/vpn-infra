@@ -89,6 +89,9 @@ class FakeNetwork:
         self.commands.append(argv)
         name = argv[-1]
         if argv[0] == "ifup":
+            if "--no-scripts" in argv:
+                self.record_state(name, True)
+                return ""
             self.add_link(specification(name))
             if self.fail_up:
                 raise ReconcileError("ifup failed")
@@ -159,6 +162,29 @@ class ReconcileTests(unittest.TestCase):
     def healthy(self):
         self.files(self.desired)
         self.network.add_link(self.desired)
+
+    def test_register_existing_owned_link_without_recreating_it(self):
+        self.files(self.desired)
+        self.network.add_link(self.desired, state=False)
+        name = self.desired["name"]
+        original = dict(self.network.links[name])
+        self.assertTrue(self.reconcile(check_mode=True)[1])
+        self.assertNotIn(name, self.role.state())
+        self.assertTrue(self.reconcile()[1])
+        self.assertEqual(self.role.state()[name], name)
+        self.assertEqual(self.network.links[name], original)
+        self.assertFalse(self.reconcile()[1])
+
+    def test_bounce_preflights_ownership_before_touching_any_link(self):
+        self.healthy()
+        foreign = specification("wgforeign")
+        self.files(foreign)
+        self.write(self.role.interfaces_dir / "wgforeign", "iface wgforeign inet manual\n")
+        self.network.add_link(foreign)
+        plan, changed = self.role.bounce([self.desired, foreign])
+        self.assertFalse(changed)
+        self.assertEqual(plan.report["conflicts"], ["wgforeign"])
+        self.assertEqual(self.network.commands, [])
 
     def test_five_sn3_stale_names_report_and_retire_without_ifdown(self):
         self.healthy()

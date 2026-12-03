@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from ipaddress import ip_network
@@ -320,7 +321,19 @@ class Reconciler:
             changes.append("endpoint")
         if not same_wg_settings(current, spec["config"]):
             changes.append("wireguard_runtime")
+        if iface.ifstate is None:
+            changes.append("ifupdown_state")
         return changes
+
+    def register_ifupdown(self, iface):
+        # Let ifupdown take its own state lock without running the real stanza's hooks.
+        name = iface.name
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.lock.parent) as stanza:
+            stanza.write(f"iface {name} inet manual\n")
+            stanza.flush()
+            self.command("ifup", "--no-scripts", "--interfaces", stanza.name, name)
+        if self.state().get(name) != name or self.links().get(name, {}).get("ifindex") != iface.link["ifindex"]:
+            raise ReconcileError(f"could not register {name} with ifupdown without replacing the link")
 
     def clear_ifstate(self, name):
         if name in self.state():
@@ -328,15 +341,12 @@ class Reconciler:
             if name in self.state():
                 raise ReconcileError(f"ifupdown still records {name} after clearing stale state")
 
-    def retire(self, iface):
+    def take_down(self, iface):
         name = iface.name
-        for file in (iface.definition, iface.config):
-            if file:
-                file.ensure_unchanged()
         live = self.links().get(name)
+        if live and (not iface.link or kind(live) != "wireguard" or live["ifindex"] != iface.link["ifindex"]):
+            raise ReconcileError(f"{name} changed since discovery; rerun")
         if live:
-            if not iface.link or kind(live) != "wireguard" or live["ifindex"] != iface.link["ifindex"]:
-                raise ReconcileError(f"{name} changed since discovery; rerun")
             if iface.definition:
                 self.command("ifdown", "--force", "--interfaces", str(iface.definition.path), name)
             else:
@@ -345,6 +355,12 @@ class Reconciler:
                 raise ReconcileError(f"{name} is still in the kernel after teardown; configuration retained")
         if VPN_NAME.fullmatch(name):
             self.clear_ifstate(name)
+
+    def retire(self, iface):
+        for file in (iface.definition, iface.config):
+            if file:
+                file.ensure_unchanged()
+        self.take_down(iface)
         for file in (iface.config, iface.definition):
             if file:
                 file.ensure_unchanged()
@@ -441,19 +457,56 @@ class Reconciler:
             if name in self.links():
                 raise ReconcileError(f"{name} appeared since discovery; rerun")
             self.bring_up(name)
+        elif "ifupdown_state" in changes:
+            self.register_ifupdown(iface)
+
+    def operation_lock(self, read_only):
+        return nullcontext() if read_only else os.fdopen(
+            os.open(self.lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w"
+        )
+
+    @staticmethod
+    def take_lock(handle):
+        if handle is not None:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ReconcileError("another VPN reconciliation is running; retry when it finishes") from None
+
+    def bounce(self, specifications, *, report_only=False, check_mode=False):
+        names = {spec["name"] for spec in specifications}
+        read_only = report_only or check_mode
+        with self.operation_lock(read_only) as handle:
+            self.take_lock(handle)
+            candidates = [iface for iface in self.discover(names, ()) if iface.name in names]
+            conflicts = [iface.name for iface in candidates if iface.conflict or not (
+                iface.owned_definition and iface.owned_config
+            )]
+            report = {"conflicts": conflicts, "bounce": []}
+            if conflicts:
+                return Plan(report, [], [], True), False
+            now = time.time()
+            selected = []
+            for iface in candidates:
+                if iface.link:
+                    handshakes = self.command("wg", "show", iface.name, "latest-handshakes")
+                    latest = max((int(line.split()[-1]) for line in handshakes.splitlines()), default=0)
+                    if latest and abs(now - latest) <= 300:
+                        continue
+                selected.append(iface)
+            report["bounce"] = [iface.name for iface in selected]
+            if not read_only:
+                for iface in selected:
+                    iface.definition.ensure_unchanged()
+                    iface.config.ensure_unchanged()
+                    self.take_down(iface)
+                    self.bring_up(iface.name)
+            return Plan(report, [], [], False), bool(selected) and not report_only
 
     def reconcile(self, specifications, protected, mode, approved, *, report_only=False, check_mode=False):
         read_only = report_only or check_mode
-        # Serialize concurrent runs of this role. Report and check mode never create the lock file.
-        lock = nullcontext() if read_only else os.fdopen(
-            os.open(self.lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w"
-        )
-        with lock as handle:
-            if handle is not None:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise ReconcileError("another VPN reconciliation is running; retry when it finishes") from None
+        with self.operation_lock(read_only) as handle:
+            self.take_lock(handle)
             plan = self.plan(specifications, protected, mode, approved)
             changed = bool(plan.removals or plan.desired) and not plan.blocked and not report_only
             if not (read_only or plan.blocked):

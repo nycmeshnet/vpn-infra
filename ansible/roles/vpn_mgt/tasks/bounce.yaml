@@ -1,0 +1,8 @@
+---
+- name: Validate and render desired peer state
+  ansible.builtin.import_tasks: reconcile.yaml
+
+- name: Bounce inactive managed peers
+  ansible.builtin.import_tasks: apply_reconciliation.yaml
+  vars:
+    vpn_mgt_bounce_inactive: true
