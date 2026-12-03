@@ -66,7 +66,7 @@ IMPORTANT COSTING NOTES:
 
 ## Validate peer inventories
 
-Run `uv run --locked ./test.sh` from the repository root to validate all four inventories and run the regression tests. Run `uv run --locked python scripts/validate_inventory.py --environment prod1` to validate SN3 only.
+With Python 3.13 and uv, run `uv run --locked ./test.sh` from the repository root to validate all four inventories and run the regression tests. Run `uv run --locked python scripts/validate_inventory.py --environment prod1` to validate SN3 only.
 
 `NAME` is the case-sensitive 2–13 ASCII letter or digit suffix after `wg`. Listening ports must be integers from 1025 to 65535. Interface subnets must fit within the server’s allocation. `PEER_ALLOWED_IPS` accepts comma-separated IPv4 CIDRs, including ranges shared with other interfaces.
 
