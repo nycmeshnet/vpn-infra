@@ -1,3 +1,8 @@
+# These site-to-site tunnels need operator review before retirement.
+wireguard_protected_interfaces:
+  - wgsn3
+  - wgsn10
+
 wireguard_configs:
 
 ## OSPF Connections
