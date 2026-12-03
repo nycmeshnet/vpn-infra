@@ -46,7 +46,7 @@ def smoke():
 
     def peer(name, address, port, **options):
         spec = specification(name, address, port, **options)
-        spec["config"] = spec["config"].replace("synthetic-only-do-not-log", test_key).replace("synthetic-peer-key", peer_public)
+        spec["config"] = spec["config"].replace("synthetic-only-do-not-log", test_key).replace(f"synthetic-peer-key-{name}", peer_public)
         return spec
 
     first = peer("wgfirst", "10.70.250.1/31", 55501, endpoint="127.0.0.1:55503")

@@ -191,6 +191,7 @@ class Plan:
     desired: list
     removals: list
     blocked: bool
+    renames: dict | None = None
 
 
 class Reconciler:
@@ -246,7 +247,8 @@ class Reconciler:
             raise ReconcileError("refusing reconciliation with an empty inventory or invalid or duplicate interface names")
         report = {key: [] for key in ("create", "update", "remove", "preserve", "unchanged", "conflicts", "retained_live", "deferred")}
         removals, changes = [], []
-        for iface in self.discover(desired, protected):
+        interfaces = list(self.discover(desired, protected))
+        for iface in interfaces:
             name = iface.name
             if name in desired:
                 if iface.conflict or (iface.config and not iface.owned_config) or (
@@ -280,20 +282,82 @@ class Reconciler:
             elif iface.link:
                 report["retained_live"].append(name)
 
-        applicable_changes = []
         for iface, spec, peer_changes in changes:
             action = "update" if iface.link else "create"
-            if report["retained_live"] and "listen_port" in peer_changes:
-                action = "deferred"
-            else:
-                applicable_changes.append((iface, spec, peer_changes))
             report[action].append({"name": iface.name, "changes": peer_changes})
 
         limit = max(1, (len(desired) + len(report["remove"])) // 10)
         unapproved = [item["name"] for item in report["remove"] if item["name"] not in approved]
         report["removal_limit"] = limit
         report["removal_guard"] = len(unapproved) > limit
-        return Plan(report, applicable_changes, removals, bool(report["conflicts"]) or (mode == "apply" and report["removal_guard"]))
+        blocked = bool(report["conflicts"]) or (mode == "apply" and report["removal_guard"])
+        if blocked:
+            return Plan(report, changes, removals, True)
+        renames = self.find_renames(changes, removals, report["conflicts"])
+        for target, source in renames.items():
+            if source.link and not (source.owned_definition and source.owned_config and VPN_NAME.fullmatch(source.name)):
+                report["conflicts"].append(f"{source.name}: cannot safely restore the source of rename to {target}")
+        ordered = self.order_port_moves(changes, interfaces, removals, renames, report["conflicts"])
+        report["temporary_ports"] = [iface.name for iface, _, flags in ordered if flags == ["temporary_port"]]
+        report["rename"] = [{"from": source.name, "to": target} for target, source in renames.items()]
+        return Plan(report, ordered, removals, bool(report["conflicts"]), renames)
+
+    def find_renames(self, changes, removals, conflicts):
+        replacements = {wg_sections(spec["config"])[1][0]["PublicKey"]: iface.name
+                        for iface, spec, _ in changes if not iface.link}
+        if not replacements:
+            return {}
+        renames = {}
+        for source in removals:
+            content = (self.command("wg", "showconf", source.name) if source.link
+                       else source.config.content if source.config else "")
+            _, peers = wg_sections(content)
+            target = replacements.get(peers[0].get("PublicKey")) if len(peers) == 1 else None
+            if target:
+                if target in renames:
+                    conflicts.append(f"{target}: multiple retirement candidates match this rename")
+                renames[target] = source
+        return renames
+
+    def order_port_moves(self, changes, interfaces, removals, renames, conflicts):
+        pending = {iface.name: (iface, spec, flags) for iface, spec, flags in changes
+                   if "listen_port" in flags or "bring_up" in flags}
+        if not pending:
+            return changes
+        old_names = {source.name: target for target, source in renames.items()}
+        retired = {iface.name for iface in removals} - old_names.keys()
+        occupied = {}
+        for iface in interfaces:
+            if kind(iface.link) == "wireguard" and iface.name not in retired:
+                device, _ = wg_sections(self.command("wg", "showconf", iface.name))
+                if device.get("ListenPort"):
+                    occupied[int(device["ListenPort"])] = old_names.get(iface.name, iface.name)
+        targets = {name: int(wg_sections(spec["config"])[0]["ListenPort"])
+                   for name, (_, spec, _) in pending.items()}
+        for name, port in targets.items():
+            holder = occupied.get(port)
+            if holder and holder != name and holder not in pending:
+                conflicts.append(f"{name}: UDP port {port} is held by {holder}")
+        if conflicts:
+            return changes
+        ordered = [change for change in changes if change[0].name not in pending]
+        while pending:
+            ready = next((name for name in pending if occupied.get(targets[name]) in (None, name)), None)
+            if ready is not None:
+                ordered.append(pending.pop(ready))
+                occupied = {port: owner for port, owner in occupied.items() if owner != ready}
+                occupied[targets[ready]] = ready
+                continue
+            # Free one port in a cycle. Let the kernel select an unused temporary port.
+            movable = next((name for name, (iface, _, _) in pending.items() if iface.link
+                            and name in occupied.values()), None)
+            if movable is None:
+                conflicts.append("port cycle between renamed interfaces requires a staged migration")
+                return changes
+            iface, spec, _ = pending[movable]
+            ordered.append((iface, spec, ["temporary_port"]))
+            occupied = {port: owner for port, owner in occupied.items() if owner != movable}
+        return ordered
 
     def desired_changes(self, iface, spec):
         changes = []
@@ -503,6 +567,65 @@ class Reconciler:
                     self.bring_up(iface.name)
             return Plan(report, [], [], False), bool(selected) and not report_only
 
+    def rename(self, source, target, spec, changes):
+        for iface in (source, target):
+            for file in (iface.definition, iface.config):
+                if file:
+                    file.ensure_unchanged()
+        self.take_down(source)
+        try:
+            self.converge(target, spec, changes)
+        except (OSError, ReconcileError):
+            # Keep the source files in place until the replacement is verified.
+            for file, path, desired in (
+                (target.definition, self.interfaces_dir / target.name, spec["definition"]),
+                (target.config, self.config_dir / f"{target.name}.conf", spec["config"]),
+            ):
+                current = File.read(path)
+                if current and current.matches(desired):
+                    current.ensure_unchanged()
+                    if file:
+                        self.atomic_write(path.parent, file.content, path)
+                    else:
+                        path.unlink()
+            if source.link and source.name not in self.links():
+                source.definition.ensure_unchanged()
+                source.config.ensure_unchanged()
+                self.bring_up(source.name)
+            raise
+        self.retire(source)
+
+    def apply_changes(self, plan):
+        renames = plan.renames
+        sources = {iface.name for iface in renames.values()}
+        for iface in plan.removals:
+            if iface.name not in sources:
+                self.retire(iface)
+        moved = []
+        try:
+            for iface, spec, changes in plan.desired:
+                if changes == ["temporary_port"] or ("listen_port" in changes and iface.link):
+                    live = self.links().get(iface.name, {})
+                    if live.get("ifindex") != iface.link["ifindex"] or kind(live) != "wireguard":
+                        raise ReconcileError(f"{iface.name} changed since discovery; rerun")
+                    device, _ = wg_sections(self.command("wg", "showconf", iface.name))
+                    moved.append((iface, device["ListenPort"]))
+                if changes == ["temporary_port"]:
+                    self.command("wg", "set", iface.name, "listen-port", "0")
+                elif iface.name in renames:
+                    self.rename(renames[iface.name], iface, spec, changes)
+                else:
+                    self.converge(iface, spec, changes)
+        except (OSError, ReconcileError) as error:
+            for iface, port in reversed(moved):
+                live = self.links().get(iface.name, {})
+                if live.get("ifindex") == iface.link["ifindex"] and kind(live) == "wireguard":
+                    try:
+                        self.command("wg", "set", iface.name, "listen-port", port)
+                    except ReconcileError:
+                        raise ReconcileError(f"reconciliation failed and could not restore the port for {iface.name}; rerun") from error
+            raise
+
     def reconcile(self, specifications, protected, mode, approved, *, report_only=False, check_mode=False):
         read_only = report_only or check_mode
         with self.operation_lock(read_only) as handle:
@@ -510,8 +633,5 @@ class Reconciler:
             plan = self.plan(specifications, protected, mode, approved)
             changed = bool(plan.removals or plan.desired) and not plan.blocked and not report_only
             if not (read_only or plan.blocked):
-                for iface in plan.removals:
-                    self.retire(iface)
-                for change in plan.desired:
-                    self.converge(*change)
+                self.apply_changes(plan)
             return plan, changed

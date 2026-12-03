@@ -37,7 +37,7 @@ ListenPort = {port}
 
 # {name[2:]}
 [Peer]
-PublicKey = synthetic-peer-key
+PublicKey = synthetic-peer-key-{name}
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 """
@@ -73,6 +73,11 @@ class FakeNetwork:
         if state:
             self.record_state(name, True)
 
+    @staticmethod
+    def replace_port(content, port):
+        previous = wg_sections(content)[0]["ListenPort"]
+        return content.replace(f"ListenPort = {previous}", f"ListenPort = {port}")
+
     def record_state(self, name, present):
         state = self.reconciler.state()
         if present:
@@ -92,7 +97,9 @@ class FakeNetwork:
             if "--no-scripts" in argv:
                 self.record_state(name, True)
                 return ""
-            self.add_link(specification(name))
+            spec = specification(name)
+            spec["config"] = (self.reconciler.config_dir / f"{name}.conf").read_text()
+            self.add_link(spec)
             if self.fail_up:
                 raise ReconcileError("ifup failed")
         elif argv[0] == "ifdown":
@@ -103,6 +110,9 @@ class FakeNetwork:
                 self.links.pop(name, None)
         elif argv[:3] == ("ip", "link", "delete"):
             self.links.pop(name)
+        elif argv[:2] == ("wg", "set"):
+            port = argv[-1] if argv[-1] != "0" else "59999"
+            self.configs[argv[2]] = self.replace_port(self.configs[argv[2]], port)
         elif argv[:2] == ("wg", "syncconf"):
             path = Path(argv[-1])
             assert path.stat().st_mode & 0o777 == 0o600
@@ -294,18 +304,55 @@ class ReconcileTests(unittest.TestCase):
         self.assertFalse(self.reconcile()[1])
         self.assertEqual(len(self.network.commands), 2)
 
-    def test_live_hold_defers_listen_port_changes_but_allows_missing_peer_recovery(self):
+    def test_hold_allows_unrelated_changes_and_blocks_its_own_port(self):
         self.healthy()
         protected = specification("wgsn10", port=51810)
         self.network.add_link(protected)
-        changed_port = specification(port=51899)
-        plan, changed = self.role.reconcile([changed_port], ("wgsn10",), "apply", ())
+        colliding = specification(port=51810)
+        plan, changed = self.role.reconcile([colliding], ("wgsn10",), "apply", ())
         self.assertFalse(changed)
-        self.assertEqual(plan.report["deferred"][0]["name"], "wgwanted")
-        self.assertIn("listen_port", plan.report["deferred"][0]["changes"])
+        self.assertTrue(plan.blocked)
+        self.assertIn("51810 is held by wgsn10", plan.report["conflicts"][0])
         self.assertEqual(self.network.commands, [])
-        self.network.links.pop("wgwanted")
-        self.assertTrue(self.reconcile(protected=("wgsn10",))[1])
+        compatible = specification(port=51899)
+        self.assertTrue(self.role.reconcile([compatible], ("wgsn10",), "apply", ())[1])
+
+    def test_chained_port_moves_and_swaps(self):
+        self.healthy()
+        second = specification("wgsecond", port=51821)
+        self.files(second)
+        self.network.add_link(second)
+        first_new, second_new = specification(port=51821), specification("wgsecond", port=51822)
+        self.assertTrue(self.role.reconcile([first_new, second_new], (), "apply", ())[1])
+        self.assertEqual([command[2] for command in self.network.commands if command[:2] == ("wg", "syncconf")],
+                         ["wgsecond", "wgwanted"])
+        self.network.commands.clear()
+        swapped = [specification(port=51822), specification("wgsecond", port=51821)]
+        self.assertTrue(self.role.reconcile(swapped, (), "apply", ())[1])
+        self.assertEqual(self.network.commands[0], ("wg", "set", "wgsecond", "listen-port", "0"))
+        self.assertFalse(self.role.reconcile(swapped, (), "apply", ())[1])
+
+    def test_rename_restores_previous_live_peer_when_new_ifup_fails(self):
+        self.healthy()
+        replacement = specification("wgreplacement", port=51820)
+        replacement["config"] = replacement["config"].replace("synthetic-peer-key-wgreplacement", "synthetic-peer-key-wgwanted")
+        run = self.role.command
+
+        def fail_new(*args):
+            if args[0] == "ifup" and args[-1] == "wgreplacement":
+                raise ReconcileError("replacement failed")
+            return run(*args)
+
+        self.role.command = fail_new
+        with self.assertRaisesRegex(ReconcileError, "replacement failed"):
+            self.role.reconcile([replacement], (), "apply", ())
+        self.assertIn("wgwanted", self.network.links)
+        self.assertTrue(self.definition.exists())
+        self.assertFalse((self.role.interfaces_dir / "wgreplacement").exists())
+        self.role.command = run
+        self.assertTrue(self.role.reconcile([replacement], (), "apply", ())[1])
+        self.assertNotIn("wgwanted", self.network.links)
+        self.assertFalse(self.definition.exists())
 
     def test_legacy_marker_upgrade_preserves_runtime(self):
         self.files(self.desired, legacy=True)
