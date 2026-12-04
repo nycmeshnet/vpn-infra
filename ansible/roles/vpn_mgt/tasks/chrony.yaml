@@ -1,0 +1,73 @@
+---
+- name: Install chrony
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+    lock_timeout: 240
+    policy_rc_d: 101
+  register: vpn_mgt_chrony_package
+
+- name: Configure chrony daemon options for LXC
+  ansible.builtin.lineinfile:
+    path: /etc/default/chrony
+    regexp: '^DAEMON_OPTS='
+    line: 'DAEMON_OPTS="-F 1 -x"'
+  register: vpn_mgt_chrony_options
+
+- name: Configure bootstrap NTP service
+  ansible.builtin.lineinfile:
+    path: /etc/chrony/chrony.conf
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    state: present
+  loop:
+    - regexp: '^allow\s+0\.0\.0\.0/0\s*$'
+      line: 'allow 0.0.0.0/0'
+    - regexp: '^ratelimit(\s|$)'
+      line: 'ratelimit interval 1 burst 8'
+    - regexp: '^cmdport(\s|$)'
+      line: 'cmdport 0'
+  register: vpn_mgt_chrony_config
+
+- name: Create chrony systemd drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/chrony.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure chrony systemd sandboxing for LXC
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/chrony.service.d/10-lxc.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      ProtectProc=default
+      ProcSubset=all
+      ProtectControlGroups=no
+      ProtectKernelTunables=no
+      ProtectKernelModules=no
+      ProtectKernelLogs=no
+  register: vpn_mgt_chrony_systemd
+
+- name: Validate chrony configuration
+  ansible.builtin.command:
+    cmd: /usr/sbin/chronyd -p
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Enable and start chrony
+  ansible.builtin.systemd_service:
+    name: chrony.service
+    enabled: true
+    daemon_reload: "{{ vpn_mgt_chrony_systemd.changed }}"
+    state: >-
+      {{ 'restarted' if (
+        vpn_mgt_chrony_package.changed
+        or vpn_mgt_chrony_options.changed
+        or vpn_mgt_chrony_config.changed
+        or vpn_mgt_chrony_systemd.changed
+      ) else 'started' }}
