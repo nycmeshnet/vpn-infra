@@ -25,6 +25,9 @@
 -A INPUT -s 10.0.0.0/8 -p udp -m state --state NEW -m udp --dport 3785 -j ACCEPT
 -A INPUT -s 10.0.0.0/8 -p udp -m state --state NEW -m udp --dport 4784 -j ACCEPT
 
+# Allow bootstrap NTP before WireGuard tunnel establishment
+-A INPUT -i eth0 -d {{ WG_PUBLIC_IP }}/32 -p udp --dport 123 -j ACCEPT
+
 # Disallow establishing VPN connections from intra-mesh addresses (except for site-to-site ports 51800-51819).
 # VPNs are supposed to be for external connections and this prevents the ouroboros condition
 -A INPUT -s 10.0.0.0/8 -p udp -m udp --dport 51820:53000 -j REJECT --reject-with icmp-port-unreachable

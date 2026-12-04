@@ -44,6 +44,11 @@
 - name: System interfaces
   ansible.builtin.include_tasks: system_interfaces.yaml
 
+- name: Setup bootstrap NTP
+  ansible.builtin.include_tasks: chrony.yaml
+  tags:
+    - ntp
+
 - name: Remove old interfaces
   ansible.builtin.include_tasks: cleanup_interfaces.yaml
   loop: "{{ wireguard_configs }}"
